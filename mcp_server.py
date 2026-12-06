@@ -31,7 +31,12 @@ MOVES = {"forward": "FORWARD", "backward": "BACKWARD", "left": "LEFT", "right": 
 CAMERA = {"left": "CAM_LEFT", "right": "CAM_RIGHT", "up": "CAM_UP", "down": "CAM_DOWN", "center": "CAM_CENTER"}
 MAX_DRIVE_S = 3.0  # il Pi scade dopo 0,8 s: qui si rinnova ogni 250 ms, ma mai oltre questo tetto
 REPEAT_S = 0.25
+ROOMS_INDEX = Path(__file__).resolve().parent.parent / "macchina-setup" / "models" / "rooms.npz"
+GOAL_MAX_S = 120.0
+GOAL_RENEW_S = 2.0  # il Pi spegne l'autonomia ON dopo 30 s senza rinnovo
 SAY_MAX_CHARS = 300
+SAY_VOICE = os.getenv("SAY_VOICE", "it_IT-paola-medium")
+VOICES_DIR = Path(__file__).with_name("voices")  # modelli Piper (gitignored): python -m piper.download_voices --download-dir macchinina-brain/voices <voce>
 SAY_RATE = 44100  # audio_server.py riproduce a 44100 Hz (aplay -r 44100)
 SAY_PEAK = 0.08  # audio_server.py moltiplica x10 (pensato per il microfono del browser): così il picco arriva a ~0,8
 SAY_CHUNK = 1024  # byte per invio (multiplo di 4): il server scarta la sessione se riceve float32 spezzati
@@ -44,6 +49,7 @@ WAKE = re.compile(os.getenv("WAKE_WORD", r"macchin|mattin|machin|maccin"), re.IG
 DIALOG_S = float(os.getenv("DIALOG_S", "25"))
 speech = deque(maxlen=50)  # (timestamp, testo) non ancora letti
 speech_lock = threading.Condition()
+autonomy_log = deque(maxlen=100)  # eventi dell'autonomia del Pi (robot/autonomy/log)
 
 
 def heard(text):
@@ -65,7 +71,7 @@ def get_ear():
 
 
 def on_connect(client, userdata, flags, reason_code, properties=None):
-    client.subscribe([("robot/perception", 0), ("robot/speech", 0), ("robot/audio_in", 0), ("robot/ai/status", 0)])
+    client.subscribe([("robot/perception", 0), ("robot/speech", 0), ("robot/audio_in", 0), ("robot/ai/status", 0), ("robot/autonomy/log", 0)])
 
 
 def on_message(client, userdata, msg):
@@ -84,6 +90,11 @@ def on_message(client, userdata, msg):
                 state["blocked_reason"] = str(status.get("reason", "operatore"))
                 state["blocked_at"] = time.time()
         except (ValueError, AttributeError):
+            pass
+    elif msg.topic == "robot/autonomy/log":
+        try:
+            autonomy_log.append(json.loads(msg.payload.decode()))
+        except ValueError:
             pass
     elif msg.topic == "robot/perception":
         try:
@@ -295,21 +306,44 @@ def listen(timeout_s: float = 10.0) -> list | str:
     return got or "nessuno ha parlato"
 
 
+_piper = {}
+
+
+def synth_piper(text, voice):
+    """Sintesi neurale locale (Piper): torna PCM int16 mono a SAY_RATE."""
+    from piper import PiperVoice
+    if voice not in _piper:
+        path = VOICES_DIR / f"{voice}.onnx"
+        if not path.exists():
+            raise FileNotFoundError(f"voce Piper mancante: {path}")
+        _piper[voice] = PiperVoice.load(path)
+    v = _piper[voice]
+    chunks = [np.frombuffer(c.audio_int16_bytes, dtype=np.int16) for c in v.synthesize(text)]
+    pcm = np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.int16)
+    n = int(len(pcm) * SAY_RATE / v.config.sample_rate)
+    return np.interp(np.linspace(0, len(pcm) - 1, n), np.arange(len(pcm)), pcm).astype(np.int16)
+
+
 @mcp.tool()
-def say(text: str, voice: str = "Alice") -> str:
-    """Il robot parla: sintesi vocale sul Mac (voce italiana, di default Alice; altre: Eddy, Flo) riprodotta dall'altoparlante del robot. Massimo 300 caratteri: frasi brevi. L'ascolto è sospeso mentre parla, per non sentire sé stesso. Torna quando ha finito di parlare."""
+def say(text: str, voice: str = SAY_VOICE) -> str:
+    """Il robot parla, riprodotto dall'altoparlante del robot. Voce di default: Piper neurale locale (it_IT-paola-medium; altra: it_IT-riccardo-x_low). Con una voce macOS (Alice, Eddy, Flo) usa il sintetizzatore del Mac. Massimo 300 caratteri: frasi brevi, scrivi come si parla, SENZA virgole dentro la frase (ogni virgola è una pausa: scatta): pause solo con il punto tra una frase e l'altra. Prima di parlare vedi la skill macchinina-comportamento. L'ascolto è sospeso mentre parla, per non sentire sé stesso. Torna quando ha finito di parlare."""
     text = text.strip()[:SAY_MAX_CHARS]
     if not text:
         return "testo vuoto"
-    if not re.fullmatch(r"[A-Za-z]+( \([A-Za-z() ]+\))?", voice):
-        return "voce non valida"
-    with tempfile.TemporaryDirectory() as d:
-        aiff, wav = Path(d) / "say.aiff", Path(d) / "say.wav"
-        subprocess.run(["say", "-v", voice, "-o", str(aiff), "-f", "-"], input=text.encode(), check=True, timeout=30)
-        subprocess.run(["afconvert", "-f", "WAVE", "-d", f"LEI16@{SAY_RATE}", "-c", "1", str(aiff), str(wav)],
-                       check=True, timeout=30)
-        with wave.open(str(wav)) as w:
-            pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
+    if voice.startswith("it_IT-"):
+        if not re.fullmatch(r"it_IT-[a-z]+-[a-z_]+", voice):
+            return "voce non valida"
+        pcm = synth_piper(text, voice)
+    else:
+        if not re.fullmatch(r"[A-Za-z]+( \([A-Za-z() ]+\))?", voice):
+            return "voce non valida"
+        with tempfile.TemporaryDirectory() as d:
+            aiff, wav = Path(d) / "say.aiff", Path(d) / "say.wav"
+            subprocess.run(["say", "-v", voice, "-o", str(aiff), "-f", "-"], input=text.encode(), check=True, timeout=30)
+            subprocess.run(["afconvert", "-f", "WAVE", "-d", f"LEI16@{SAY_RATE}", "-c", "1", str(aiff), str(wav)],
+                           check=True, timeout=30)
+            with wave.open(str(wav)) as w:
+                pcm = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16)
     audio = pcm.astype(np.float32) / 32768.0
     audio = audio / (float(np.abs(audio).max()) or 1.0) * SAY_PEAK
     audio = np.concatenate([audio, np.zeros(int(0.6 * SAY_RATE), dtype=np.float32)])  # coda: il server taglia aplay alla chiusura
@@ -327,6 +361,50 @@ def say(text: str, voice: str = "Alice") -> str:
             s.sendall(data[i:i + SAY_CHUNK])
             time.sleep(max(0.0, start + (n + 1) * per_chunk * 0.97 - time.monotonic()))
     return f"detto ({seconds:.1f} s): {text}"
+
+
+def known_rooms():
+    try:
+        return sorted(set(np.load(ROOMS_INDEX, allow_pickle=True)["labels"].tolist()))
+    except (OSError, KeyError, ValueError):
+        return []
+
+
+@mcp.tool()
+def go_to_room(room: str, mode: str = "DRYRUN", timeout_s: float = 60.0) -> dict:
+    """Manda il robot in una stanza con l'autonomia del Pi (riconoscimento stanza + regole + riflessi di sicurezza). mode="DRYRUN" (default): il Pi decide e racconta ma i motori restano fermi. mode="ON": il robot si muove davvero, usalo solo con Mirko presente e il robot in una stanza senza scale. Aspetta l'esito (arrivato, rinuncio, override, timeout) e a fine corsa spegne l'autonomia e ferma i motori. Stanze: vedi errore se il nome non è valido."""
+    room = room.strip().lower()
+    rooms = known_rooms()
+    if rooms and room not in rooms:
+        return {"error": f"stanza sconosciuta: {room!r}. Stanze note: {rooms}"}
+    mode = mode.upper()
+    if mode not in ("DRYRUN", "ON"):
+        return {"error": "mode deve essere DRYRUN o ON"}
+    if not mqtt_client.is_connected():
+        return {"error": f"broker MQTT non raggiungibile su {MQTT_HOST}:1883 (docker compose up?)"}
+    timeout_s = max(5.0, min(timeout_s, GOAL_MAX_S))
+    since = time.time()
+    mqtt_client.publish("robot/perception/control", "ON", qos=1)
+    mqtt_client.publish("robot/autonomy/control", mode, qos=1)  # prima il modo: passare a OFF azzera l'obiettivo
+    mqtt_client.publish("robot/goal", room, qos=1)
+    outcome = "timeout"
+    try:
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            time.sleep(GOAL_RENEW_S)
+            mqtt_client.publish("robot/autonomy/control", mode, qos=1)
+            ev = [e for e in list(autonomy_log) if e.get("t", 0) >= since - 1 and e.get("event") in ("arrivato", "rinuncio", "override")]
+            if ev:
+                outcome = ev[-1]["event"]
+                break
+    finally:
+        mqtt_client.publish("robot/goal", "", qos=1)
+        mqtt_client.publish("robot/autonomy/control", "OFF", qos=1)
+        if mode == "ON":
+            send("STOP")
+    recent = [{k: e.get(k) for k in ("event", "why", "executed", "room", "distance_mm")}
+              for e in list(autonomy_log) if e.get("t", 0) >= since - 1][-8:]
+    return {"outcome": outcome, "mode": mode, "perception": perception_summary(), "log": recent}
 
 
 @mcp.tool()

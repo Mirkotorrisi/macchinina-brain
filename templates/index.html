@@ -36,6 +36,24 @@
     <h2>Percezione</h2>
     <label><input type="checkbox" id="perception-toggle"> Il robot guarda (accende la camera)</label>
     <div id="perception-text" style="color:#aaa; margin-top:8px;"></div>
+    <svg id="floorplan" viewBox="0 0 300 260" style="width:100%; max-width:320px; margin-top:10px;">
+        <style>
+            #floorplan .room { fill:#2a2a2a; stroke:#555; stroke-width:1.5; }
+            #floorplan .room.here { fill:#1e6b3a; stroke:#4cd37b; stroke-width:2.5; }
+            #floorplan .room.goal { stroke:#f0b429; stroke-width:2.5; stroke-dasharray:5 3; }
+            #floorplan text { fill:#ddd; font-size:11px; text-anchor:middle; pointer-events:none; }
+        </style>
+        <rect class="room" data-room="cameretta" x="10" y="10" width="95" height="75"/>
+        <rect class="room" data-room="cucina" x="145" y="10" width="145" height="75"/>
+        <rect class="room" data-room="corridoio" x="105" y="10" width="40" height="240"/>
+        <rect class="room" data-room="salotto" x="10" y="90" width="95" height="160"/>
+        <rect class="room" data-room="bagno" x="145" y="110" width="145" height="60"/>
+        <rect class="room" data-room="camera-da-letto" x="145" y="175" width="145" height="75"/>
+        <text x="57" y="50">cameretta</text><text x="217" y="50">cucina</text>
+        <text x="125" y="135" transform="rotate(-90 125 135)">corridoio</text>
+        <text x="57" y="170">salotto</text><text x="217" y="143">bagno</text>
+        <text x="217" y="216">camera da letto</text>
+    </svg>
     </div>
 
     <div style="margin-top: 20px;">
@@ -111,7 +129,13 @@
             if (!percToggle.checked) return;
             const room = p.room ? `📍 ${p.room} (${p.margin})` : '📍 stanza non sicura';
             percText.innerText = `${room} · 👁️ ${p.text}`;
+            markRoom('here', p.room);
         });
+
+        // Pianta schematica: stanza attuale (verde) e obiettivo (giallo tratteggiato)
+        function markRoom(cls, room) {
+            document.querySelectorAll('#floorplan .room').forEach(r => r.classList.toggle(cls, r.dataset.room === room));
+        }
 
         // Registrazione guide: salva (stato percepito, comando) in data/demos/ sul Mac
         const demoBtn = document.getElementById('demo-toggle');
@@ -144,6 +168,8 @@
         document.getElementById('autonomy-go').addEventListener('click', () => socket.emit('autonomy_goal', {room: document.getElementById('autonomy-goal').value}));
         socket.on('autonomy_log', (m) => {
             if (m.event === 'override' || m.event === 'spenta') { autoMode.value = 'OFF'; clearInterval(autoBeat); autoBeat = null; }
+            if (m.event === 'goal') markRoom('goal', m.why === 'nessuno' ? null : m.why);
+            if (['arrivato', 'rinuncio', 'override', 'spenta'].includes(m.event)) markRoom('goal', null);
             autoLog.innerText = `[${m.mode || ''}] ${m.event}: ${m.why}` + (m.room ? ` · 📍 ${m.room}` : '');
         });
 

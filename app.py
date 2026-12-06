@@ -11,6 +11,7 @@ import time
 import urllib.request
 from pathlib import Path
 from demo_recorder import DemoRecorder
+from room_learner import RoomLearner
 
 load_dotenv()
 ROBOT_IP = os.getenv("ROBOT_IP")
@@ -57,6 +58,7 @@ def index():
 
 demos = DemoRecorder(os.getenv("DEMOS_DIR", "data/demos"))
 last_perception = {}
+room_learner = RoomLearner(lambda: set(room_counts())) if os.getenv("ROOM_LEARN", "1") == "1" else None  # ROOM_LEARN=0 spegne il salvataggio automatico
 
 # --- Dataset delle stanze: foto etichettate dallo snapshot di ustreamer sul Pi ---
 ROOMS_DIR = Path(os.getenv("ROOMS_DIR", "data/rooms"))
@@ -70,24 +72,30 @@ def room_counts():
 def api_rooms():
     return jsonify(room_counts())
 
+def save_room_photo(label, source="manuale", margin=None):
+    """Salva uno snapshot del Pi in ROOMS_DIR/<label>/ con l'impronta WiFi accanto. Alza OSError se la camera non risponde."""
+    if not ROBOT_IP:
+        raise OSError("ROBOT_IP non impostato")
+    with urllib.request.urlopen(f"http://{ROBOT_IP}:8081/snapshot", timeout=5) as r:
+        jpg = r.read()
+    folder = ROOMS_DIR / label
+    folder.mkdir(parents=True, exist_ok=True)
+    stamp = int(time.time() * 1000)
+    (folder / f"{stamp}.jpg").write_bytes(jpg)
+    meta = {"source": source, "margin": margin}  # source: manuale | arrivo | auto (togliere le auto dubbie dalla cartella)
+    if last_perception.get("wifi"):  # impronta WiFi accanto alla foto, per confrontare WiFi e visione
+        meta["wifi"] = last_perception["wifi"]
+    (folder / f"{stamp}.json").write_text(json.dumps(meta))
+
 @app.route('/api/rooms/capture', methods=['POST'])
 def api_rooms_capture():
     label = re.sub(r"[^a-z0-9_-]+", "-", (request.get_json(silent=True) or {}).get("label", "").strip().lower()).strip("-")[:30]
     if not label:
         return jsonify(error="etichetta mancante"), 400
-    if not ROBOT_IP:
-        return jsonify(error="ROBOT_IP non impostato"), 500
     try:
-        with urllib.request.urlopen(f"http://{ROBOT_IP}:8081/snapshot", timeout=5) as r:
-            jpg = r.read()
-    except Exception as e:
+        save_room_photo(label)
+    except OSError as e:
         return jsonify(error=f"camera non disponibile: {e}"), 503
-    folder = ROOMS_DIR / label
-    folder.mkdir(parents=True, exist_ok=True)
-    stamp = int(time.time() * 1000)
-    (folder / f"{stamp}.jpg").write_bytes(jpg)
-    if last_perception.get("wifi"):  # impronta WiFi accanto alla foto, per confrontare WiFi e visione
-        (folder / f"{stamp}.json").write_text(json.dumps({"wifi": last_perception["wifi"]}))
     return jsonify(label=label, counts=room_counts())
 
 DRIVE_COMMANDS = {"FORWARD", "BACKWARD", "LEFT", "RIGHT", "STOP",
@@ -168,6 +176,16 @@ def handle_end_audio():
         AUDIO_CONNECTIONS[sid].close()
         del AUDIO_CONNECTIONS[sid]
 
+def learn_room(room, source, margin=None):
+    """Salva una foto automatica se il RoomLearner ha dato una stanza; non deve mai rompere la gestione MQTT."""
+    if not room:
+        return
+    try:
+        save_room_photo(room, source, margin)
+        print(f"📷 Foto automatica ({source}): {room}", flush=True)
+    except OSError as e:
+        print(f"⚠️ Foto automatica non salvata: {e}", flush=True)
+
 def handle_mqtt_message(client, userdata, message):
     if message.topic == "robot/audio_out":
         # Invia l'audio al browser via SocketIO
@@ -177,11 +195,15 @@ def handle_mqtt_message(client, userdata, message):
         last_perception.clear()
         last_perception.update(p)
         demos.update_state(p)
+        learn_room(room_learner and room_learner.observe(p), "auto", p.get("margin"))
         if demos.active:
             socketio.emit('demo_status', {'recording': True, 'rows': demos.rows})
         socketio.emit('perception', p)
     elif message.topic == "robot/autonomy/log":
-        socketio.emit('autonomy_log', json.loads(message.payload.decode()))
+        log = json.loads(message.payload.decode())
+        if log.get("event") == "arrivato" and room_learner:  # why = nome della stanza dell'obiettivo
+            learn_room(room_learner.arrived(log.get("why")), "arrivo")
+        socketio.emit('autonomy_log', log)
     elif message.topic == "robot/speech":
         # Invia la trascrizione di Whisper al browser
         socketio.emit('speech_transcript', {'text': message.payload.decode()})
